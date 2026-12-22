@@ -1,0 +1,117 @@
+{
+  "name": "Client Delay Rescheduling",
+  "nodes": [
+    {
+      "name": "Start Rescheduling",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "name": "Project Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        250,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const config = {\n  project: 'Client project',\n  materialsAvailableOn: '',\n  promisedDeliveryOn: '',\n  remainingMinutes: 240,\n  calendarIds: ['primary'],\n  timeZone: 'Asia/Riyadh',\n  workDays: [7, 1, 2, 3, 4],\n  workStart: '09:00',\n  workEnd: '17:00',\n  bufferMinutes: 15,\n  minSessionMinutes: 30,\n  searchDays: 30,\n};\nconst fail = message => { throw new Error('Check the scheduling settings. ' + message); };\nconst isDate = value => /^\\d{4}-\\d{2}-\\d{2}$/.test(value) && new Date(value).toJSON()?.slice(0,10) === value;\nconst minute = value => /^([01]\\d|2[0-3]):[0-5]\\d$/.test(value) ? Number(value.slice(0,2))*60+Number(value.slice(3)) : NaN;\nif (!config.project.trim() || !isDate(config.materialsAvailableOn) || !isDate(config.promisedDeliveryOn)) fail('Enter a project name and valid availability and delivery dates in YYYY-MM-DD format.');\nconst bounds = [[config.remainingMinutes,1,24000],[config.bufferMinutes,0,180],[config.minSessionMinutes,1,480],[config.searchDays,1,90]];\nif (bounds.some(([n,l,h])=>!Number.isInteger(n)||n<l||n>h)) fail('Check the duration, buffer, session length and search window.');\nif (!Array.isArray(config.calendarIds) || !config.calendarIds.length || config.calendarIds.length>10 || config.calendarIds.some(id=>typeof id!=='string'||!id.trim()|| id.trim()!==id) || new Set(config.calendarIds).size!==config.calendarIds.length) fail('Enter 1 to 10 distinct calendar IDs.');\nif (!Array.isArray(config.workDays) || !config.workDays.length || config.workDays.some(x=>!Number.isInteger(x)||x<1||x>7) || !(minute(config.workEnd)-minute(config.workStart)>=config.minSessionMinutes)) fail('Check working days and hours.');\nlet formatter;\ntry {\n  formatter=new Intl.DateTimeFormat('en-CA',{timeZone:config.timeZone,year:'numeric',month:'2-digit',day:'2-digit'});\n} catch { fail('Invalid time zone.'); }\nconst nowMs=$now.toMillis();\nconst today=formatter.formatToParts(new Date(nowMs));\nconst datePart=key=>today.find(p=>p.type===key).value;\nconst todayDay=datePart('year')+'-'+datePart('month')+'-'+datePart('day');\nconst firstDay=[todayDay,config.materialsAvailableOn].sort().at(-1);\nconst midnight=Date.parse(firstDay+'T00:00:00Z');\nconst freeBusyRequest={\n  timeMin:new Date(midnight-86400000).toISOString(),\n  timeMax:new Date(midnight+(config.searchDays+1)*86400000).toISOString(),\n  timeZone:config.timeZone,\n  items:config.calendarIds.map(id=>({id})),\n};\nreturn [{json:{config,firstDay,nowMs,freeBusyRequest}}];"
+      }
+    },
+    {
+      "name": "Check Google Calendar Availability",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        520,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.googleapis.com/calendar/v3/freeBusy",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.freeBusyRequest) }}",
+        "options": {
+          "timeout": 12000
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500
+    },
+    {
+      "name": "Propose Delivery Date",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        810,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const {config,firstDay,nowMs,freeBusyRequest}=$('Project Settings').first().json;\nconst response=$input.first().json;\nconst minuteMs=60000, dayMs=86400000;\nconst base={project:config.project,timeZone:config.timeZone,promisedDeliveryOn:config.promisedDeliveryOn,materialsAvailableOn:config.materialsAvailableOn};\nconst output=(state,message,fields={})=>[{json:{...base,state,message,...fields}}];\nconst failure=()=>output('calendar_error','Could not verify every calendar. Check access, calendar IDs and the connection before retrying.');\nif (response.error || !response.calendars || Date.parse(response.timeMin)>Date.parse(freeBusyRequest.timeMin) || Date.parse(response.timeMax)<Date.parse(freeBusyRequest.timeMax) || !Number.isFinite(Date.parse(response.timeMin)) || !Number.isFinite(Date.parse(response.timeMax))) return failure();\nconst busy=[];\nfor (const id of config.calendarIds) {\n  const calendar=response.calendars[id];\n  // Google may resolve the alias primary to the actual calendar ID.\n  const extra=Object.entries(response.calendars).filter(([key])=>!config.calendarIds.includes(key));\n  const entry=calendar ?? (id==='primary' && extra.length===1 ? extra[0][1] : undefined);\n  if (!entry || entry.errors?.length || !Array.isArray(entry.busy)) return failure();\n  for (const interval of entry.busy) {\n    const start=Date.parse(interval.start), end=Date.parse(interval.end);\n    if (!Number.isFinite(start)||!Number.isFinite(end)||start>=end) return failure();\n    busy.push([start-config.bufferMinutes*minuteMs,end+config.bufferMinutes*minuteMs]);\n  }\n}\nbusy.sort((a,b)=>a[0]-b[0]);\nconst merged=[];\nfor (const interval of busy) {\n  const last=merged.at(-1);\n  if (last && interval[0]<=last[1]) last[1]=Math.max(last[1],interval[1]);\n  else merged.push(interval);\n}\n\nconst formatter=new Intl.DateTimeFormat('en-GB',{timeZone:config.timeZone,dateStyle:'short',timeStyle:'short'});\nconst civil=new Intl.DateTimeFormat('en-CA',{timeZone:config.timeZone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});\nfunction localAsUtc(ms) {\n  const parts=Object.fromEntries(civil.formatToParts(new Date(ms)).map(p=>[p.type,p.value]));\n  return Date.parse(parts.year+'-'+parts.month+'-'+parts.day+'T'+parts.hour+':'+parts.minute+':'+parts.second+'Z');\n}\nfunction boundary(day,time) {\n  const target=Date.parse(day+'T'+time+':00Z');\n  // Probe offsets on both sides of this date to detect skipped or repeated local times.\n  const candidates=new Set();\n  for (const probe of [target-dayMs,target,target+dayMs]) {\n    const instant=target-(localAsUtc(probe)-probe);\n    if (localAsUtc(instant)===target) candidates.add(instant);\n  }\n  return candidates.size===1 ? [...candidates][0] : null;\n}\nlet remaining=config.remainingMinutes;\nconst sessions=[];\nfunction allocate(start,end) {\n  const available=Math.floor((end-start)/minuteMs);\n  if (remaining<=0 || available<Math.min(config.minSessionMinutes,remaining)) return;\n  const minutes=Math.min(remaining,available);\n  const stop=start+minutes*minuteMs;\n  sessions.push({start:new Date(start).toISOString(),end:new Date(stop).toISOString(),minutes,local:formatter.formatRange(new Date(start),new Date(stop))});\n  remaining-=minutes;\n}\nconst first=Date.parse(firstDay+'T00:00:00Z');\nfor (let day=0;day<config.searchDays && remaining>0;day++) {\n  const date=new Date(first+day*dayMs);\n  if (!config.workDays.includes(date.getUTCDay()||7)) continue;\n  const key=date.toISOString().slice(0,10);\n  const shiftStart=boundary(key,config.workStart), shiftEnd=boundary(key,config.workEnd);\n  if (shiftStart===null || shiftEnd===null || shiftEnd<=shiftStart) return output('work_hours_review','A time zone transition affects the working hours on '+key+'. Adjust the shift boundaries and try again.');\n  let cursor=Math.max(shiftStart,Math.ceil(nowMs/minuteMs)*minuteMs);\n  for (const [start,end] of merged) {\n    if (end<=cursor) continue;\n    if (start>=shiftEnd || remaining<=0 || cursor>=shiftEnd) break;\n    allocate(cursor,Math.min(start,shiftEnd));\n    cursor=Math.max(cursor,end);\n  }\n  if (cursor<shiftEnd) allocate(cursor,shiftEnd);\n}\nif (remaining>0) return output('no_capacity','The search window does not contain enough time to finish the work.',{remainingUnscheduledMinutes:remaining,searchDays:config.searchDays});\nconst finish=Date.parse(sessions.at(-1).end);\nconst earliestDeliveryOn=new Date(localAsUtc(finish)).toISOString().slice(0,10);\nconst slips=earliestDeliveryOn>config.promisedDeliveryOn;\nconst recommendedDeliveryOn=slips?earliestDeliveryOn:config.promisedDeliveryOn;\nreturn output(slips?'reschedule_proposed':'keep_original',slips?'Review the proposed delivery date and work sessions.':'The original delivery date is still feasible.',{\n  earliestDeliveryOn,recommendedDeliveryOn,sessions,\n  draft:slips?'Hello, based on the updated date for receiving the materials, I propose delivering “'+config.project+'” on '+recommendedDeliveryOn+'. Please confirm whether this date works for you.':null,\n});"
+      }
+    },
+    {
+      "name": "Setup Guide",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -350
+      ],
+      "parameters": {
+        "height": 295,
+        "width": 990,
+        "content": "## Client Delay Rescheduling\n1. Set the materials date, original deadline and remaining minutes in Project Settings. A future date assumes materials are ready at shift start.\n2. Select working days, hours and time zone. Add calendars for commitments and leave. Mark unavailable time as Busy.\n3. Connect Google Calendar OAuth2 and run manually. Review the proposed work sessions before confirming a delivery date.\n4. No calendar entries are created and no client messages are sent."
+      }
+    }
+  ],
+  "connections": {
+    "Start Rescheduling": {
+      "main": [
+        [
+          {
+            "node": "Project Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Project Settings": {
+      "main": [
+        [
+          {
+            "node": "Check Google Calendar Availability",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Google Calendar Availability": {
+      "main": [
+        [
+          {
+            "node": "Propose Delivery Date",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
